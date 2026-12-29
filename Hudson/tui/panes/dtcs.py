@@ -31,22 +31,23 @@ if TYPE_CHECKING:
 def _raw_dtc_decoder(messages: list) -> bytes:
     """Passthrough decoder for mode 07/0A responses.
 
-    Strips the service echo byte (mode + 0x40) and DTC count byte from each
+    Strips the service echo byte (mode + 0x40) and any DTC count byte from each
     message, then concatenates the DTC pairs. Mode 07/0A use a functional
     broadcast (0x7DF) so multiple ECUs may respond as separate Message objects.
     """
     result = b""
     for msg in messages:
         data = bytes(msg.data)
-        if len(data) > 2:
-            result += data[2:]
+        # CAN replies carry a count byte after the service echo, K-line ones do
+        # not; codes are 2 bytes each, so the parity of the length tells which.
+        result += data[2:] if len(data) % 2 == 0 else data[1:]
     return result
 
 
 GET_PENDING_DTC = OBDCommand(
     "GET_PENDING_DTC",
     "Pending Diagnostic Trouble Codes (mode 07)",
-    b"\x07",
+    b"07",
     0,
     _raw_dtc_decoder,
     ECU.ALL,
@@ -56,7 +57,7 @@ GET_PENDING_DTC = OBDCommand(
 GET_PERMANENT_DTC = OBDCommand(
     "GET_PERMANENT_DTC",
     "Permanent Diagnostic Trouble Codes (mode 0A)",
-    b"\x0A",
+    b"0A",
     0,
     _raw_dtc_decoder,
     ECU.ALL,
@@ -286,7 +287,10 @@ class DtcPane(Widget):
 
     async def action_refresh(self) -> None:
         self.query_one("#dtc-status", Static).update(" Scanning all modes...")
-        await self._do_scan()
+        try:
+            await self._do_scan()
+        finally:
+            self.post_message(self.ScanPhase(""))  # live polling is paused until this
 
     async def action_clear_codes(self) -> None:
         confirmed = await self.app.push_screen_wait(ClearDtcConfirmScreen())
@@ -460,8 +464,9 @@ class DtcPane(Widget):
                     _addrs = sorted({0x7E0, 0x7E1} | set(_disc.found.keys()))
                 else:
                     _addrs = None
+                answered: set[int] = set()
                 uds_results = await scan_ecus_for_dtcs(
-                    self._connection, sub_fn=0x02, addresses=_addrs
+                    self._connection, sub_fn=0x02, addresses=_addrs, answered=answered
                 )
                 uds_total = 0
                 for addr, records in uds_results.items():
@@ -477,8 +482,10 @@ class DtcPane(Widget):
                             log.debug("Duplicate or invalid UDS row key %s — skipping", key)
                 if uds_total:
                     status_parts.append(f"UDS: {uds_total}")
+                elif answered:
+                    status_parts.append(f"UDS: none ({len(answered)} module(s) answered)")
                 else:
-                    status_parts.append("UDS: none")
+                    status_parts.append("UDS: no module answered")
             except Exception as exc:
                 log.exception("UDS 0x19 scan failed")
                 status_parts.append(f"UDS: error — {exc}")
@@ -526,7 +533,11 @@ class DtcPane(Widget):
     async def _refresh_clear_stats(self) -> None:
         """Query ECU metrics about the last DTC clear and update the sidebar."""
 
+        supported = {c.name for c in self._init.supported_commands}
+
         async def _query_float(cmd: OBDCommand) -> float | None:
+            if supported and cmd.name not in supported:
+                return None
             try:
                 r = await self._connection.query(cmd)
                 if not r.is_null() and r.value is not None:

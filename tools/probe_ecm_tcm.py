@@ -16,7 +16,7 @@ def _passthrough(msgs):
 
 def send_at(iface, cmd: str) -> str:
     try:
-        lines = iface._ELM327__send(cmd)
+        lines = iface._ELM327__send(cmd.encode("ascii"))
         if not lines:
             return ""
         parts = []
@@ -30,7 +30,7 @@ def send_at(iface, cmd: str) -> str:
 def probe_tester_present(conn, iface, addr: int) -> bool:
     """Send TesterPresent (0x3E 0x00) to addr; return True on 0x7E response."""
     send_at(iface, f"ATSH {addr:03X}")
-    cmd = OBDCommand(f"TP_{addr:03X}", f"TesterPresent@{addr:03X}", bytes([0x3E, 0x00]), 0, _passthrough, ECU.ALL, False)
+    cmd = OBDCommand(f"TP_{addr:03X}", f"TesterPresent@{addr:03X}", bytes([0x3E, 0x00]).hex().encode(), 0, _passthrough, ECU.ALL, False)
     resp = conn.query(cmd, force=True)
     if resp.is_null() or resp.value is None:
         return False
@@ -42,7 +42,7 @@ def probe_tester_present(conn, iface, addr: int) -> bool:
 def probe_uds19(conn, iface, addr: int) -> bytes | None:
     """Send UDS 0x19 0x02 0xFF (reportDTCByStatusMask) to addr."""
     send_at(iface, f"ATSH {addr:03X}")
-    cmd = OBDCommand(f"DTC_{addr:03X}", f"UDS0x19@{addr:03X}", bytes([0x19, 0x02, 0xFF]), 0, _passthrough, ECU.ALL, False)
+    cmd = OBDCommand(f"DTC_{addr:03X}", f"UDS0x19@{addr:03X}", bytes([0x19, 0x02, 0xFF]).hex().encode(), 0, _passthrough, ECU.ALL, False)
     resp = conn.query(cmd, force=True)
     if resp.is_null() or resp.value is None:
         return None
@@ -52,7 +52,7 @@ def probe_uds19(conn, iface, addr: int) -> bytes | None:
 def probe_mode01(conn, iface, addr: int) -> bytes | None:
     """Send Mode 01 PID 0x00 (supported PIDs) to addr."""
     send_at(iface, f"ATSH {addr:03X}")
-    cmd = OBDCommand(f"M01_{addr:03X}", f"Mode01@{addr:03X}", bytes([0x01, 0x00]), 0, _passthrough, ECU.ALL, False)
+    cmd = OBDCommand(f"M01_{addr:03X}", f"Mode01@{addr:03X}", bytes([0x01, 0x00]).hex().encode(), 0, _passthrough, ECU.ALL, False)
     resp = conn.query(cmd, force=True)
     if resp.is_null() or resp.value is None:
         return None
@@ -105,7 +105,7 @@ def main() -> None:
         print("FUNCTIONAL BROADCAST (0x7DF) — raw response CAN IDs")
         print("="*60)
         send_at(iface, "ATSH 7DF")
-        cmd = OBDCommand("M01_FNC", "Mode01 broadcast", bytes([0x01, 0x00]), 0, _passthrough, ECU.ALL, False)
+        cmd = OBDCommand("M01_FNC", "Mode01 broadcast", bytes([0x01, 0x00]).hex().encode(), 0, _passthrough, ECU.ALL, False)
         resp = conn.query(cmd, force=True)
         if not resp.is_null() and resp.value is not None:
             for msg in resp.messages:
@@ -135,7 +135,7 @@ def main() -> None:
                 print(f"    {code}: {desc or '(no description)'}")
 
         print("\n  Mode 01 PID 00 (supported PIDs via K-line):")
-        m01_cmd = OBDCommand("M01_00", "Mode01 PID00", bytes([0x01, 0x00]), 0, _passthrough, ECU.ALL, False)
+        m01_cmd = OBDCommand("M01_00", "Mode01 PID00", bytes([0x01, 0x00]).hex().encode(), 0, _passthrough, ECU.ALL, False)
         resp2 = conn.query(m01_cmd, force=True)
         if resp2.is_null() or resp2.value is None:
             print("  NO RESPONSE")

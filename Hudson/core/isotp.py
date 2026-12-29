@@ -16,6 +16,9 @@ The four frame types, identified by the high nibble of byte 0:
     0x2X  Consecutive Frame    - continuation
     0x3X  Flow Control (FC)    - receiver pacing the sender
 
+`parse_elm_lines` covers the ELM327 with headers on (ATH1), as Hudson runs it:
+the adapter then prints raw frames and leaves reassembly to us.
+
 This module currently handles inbound reassembly only. Outbound segmentation
 (needed if we ever bypass the ELM327 entirely) is left for later.
 """
@@ -113,3 +116,42 @@ class Reassembler:
             self.reset()
             return result
         return None
+
+
+def parse_elm_lines(lines: list[str]) -> list[tuple[int, bytes, bool]]:
+    """Decode ELM327 output (ATH1, 11-bit CAN) into (can_id, payload, complete).
+
+    Anything that is not a CAN frame ("NO DATA", "SEARCHING...") is skipped.
+    Frames of different modules may be interleaved. Transfers with missing frames
+    are returned last, with the bytes received before the gap and complete=False.
+    """
+    messages: list[tuple[int, bytes, bool]] = []
+    pending: dict[int, Reassembler] = {}
+    broken: list[tuple[int, bytes, bool]] = []
+    for line in lines:
+        text = line.replace(" ", "")
+        # 3 header digits + 1-8 data bytes
+        if not 5 <= len(text) <= 19 or len(text) % 2 == 0:
+            continue
+        try:
+            can_id, frame = int(text[:3], 16), bytes.fromhex(text[3:])
+        except ValueError:
+            continue
+        reassembler = pending.setdefault(can_id, Reassembler())
+        # A single frame may arrive before the multi-frame answer ("response
+        # pending"), so give it its own reassembler.
+        if frame[0] >> 4 == FrameType.SINGLE:
+            reassembler = Reassembler()
+        partial = bytes(reassembler._buffer)
+        try:
+            payload = reassembler.feed(frame)
+        except IsoTpError:
+            if partial:
+                broken.append((can_id, partial, False))
+            continue
+        if payload:
+            messages.append((can_id, payload, True))
+    for can_id, reassembler in pending.items():
+        if reassembler._buffer:
+            broken.append((can_id, bytes(reassembler._buffer), False))
+    return messages + broken

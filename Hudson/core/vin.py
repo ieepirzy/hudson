@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 
 import obd
 
@@ -219,6 +220,31 @@ async def _try_kwp_1a(
         # python-obd's internal protocol cache will re-sync on the next query.
         await connection.send_at("ATD")
         await connection.send_at("ATSP0")
+
+
+# VAG part numbers: 3-character model, 9xx electrics group, 3 digits, suffix
+# letters, e.g. "4F2910115B".  Engine ECUs report theirs as calibration ID.
+_VAG_PART_NUMBER = re.compile(r"\b(?=[0-9]*[A-Z])[0-9][0-9A-Z]{2}9[0-9]{5}[A-Z]{0,2}\b")
+
+
+async def read_calibration_id(connection: ObdConnection) -> str | None:
+    """Mode 09 PID 04 — identifies the ECU software when the car reports no VIN."""
+    try:
+        response = await connection.query(obd.commands.CALIBRATION_ID, force=True)
+    except Exception as exc:
+        log.warning("calibration ID read failed: %s", exc)
+        return None
+    raw = None if response.is_null() else response.value
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode("ascii", errors="ignore")
+    if not isinstance(raw, str):
+        return None
+    text = "".join(c if c.isprintable() else " " for c in raw)
+    return " ".join(text.split()) or None
+
+
+def is_vag_calibration_id(cal_id: str) -> bool:
+    return _VAG_PART_NUMBER.search(cal_id) is not None
 
 
 # ── Public API ────────────────────────────────────────────────────────────────

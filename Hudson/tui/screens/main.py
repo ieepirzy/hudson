@@ -411,6 +411,11 @@ class MainScreen(Screen[None]):
             log.debug("StatusBar update skipped (widget not available)")
 
     def on_dtc_pane_scan_phase(self, msg: DtcPane.ScanPhase) -> None:
+        if self._poller is not None:
+            if msg.phase:
+                self._poller.pause()
+            else:
+                self._poller.resume()
         try:
             bar = self.query_one(StatusBar)
             if msg.phase:

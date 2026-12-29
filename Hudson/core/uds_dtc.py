@@ -8,8 +8,7 @@ Transport notes:
     query_uds_dtc_at_addr — no TOCTOU risk across concurrent callers.
   - ATAT 0 disables adaptive timing before the scan so all ECUs are polled
     with a fixed ELM327 timeout.  ATAT is restored to 1 in the finally block.
-  - ATST is managed per-query by query_uds_at_addr (set to MODE22_TIMEOUT_S
-    when timeout differs from config, restored in finally).
+  - ATST is managed by the connection, which only resends it when it changes.
   - Per-ECU errors are caught and logged individually so a non-responding ECU
     does not abort the sweep of remaining addresses.
 """
@@ -17,7 +16,8 @@ Transport notes:
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import TYPE_CHECKING
 
@@ -50,6 +50,7 @@ async def scan_ecus_for_dtcs(
     *,
     sub_fn: int = 0x02,
     addresses: list[int] | None = None,
+    answered: set[int] | None = None,
 ) -> dict[int, list[DtcRecord]]:
     """Query each ECU address for DTCs via UDS service 0x19.
 
@@ -75,6 +76,8 @@ async def scan_ecus_for_dtcs(
             f"(wrong CAN bus speed can cause bus errors on the vehicle network)."
         )
 
+    _require_11bit(connection)
+
     if addresses is None:
         addresses = STANDARD_ECU_ADDRESSES
 
@@ -97,6 +100,8 @@ async def scan_ecus_for_dtcs(
                 if response.status == UdsResponseStatus.NO_RESPONSE:
                     log.debug("UDS 0x19 sub_fn=0x%02X @ 0x%03X: no response", sub_fn, addr)
                     continue
+                if answered is not None:
+                    answered.add(addr)
                 if response.status == UdsResponseStatus.NEGATIVE_RESPONSE:
                     log.debug(
                         "UDS 0x19 sub_fn=0x%02X @ 0x%03X: negative response (NRC 0x%02X)",
@@ -142,7 +147,20 @@ async def scan_ecus_for_dtcs(
 # followed (some vehicles use lower ranges; J1939 uses 29-bit IDs entirely),
 # but it covers the overwhelming majority of standard OBD2 CAN networks.
 BRUTE_FORCE_CANDIDATE_RANGE: range = range(0x700, 0x800)
-_BRUTE_FORCE_SKIP: frozenset[int] = frozenset({0x7DF})
+# 0x7E8–0x7EF are the IDs ECUs *reply* on; sending there would impersonate one.
+_BRUTE_FORCE_SKIP: frozenset[int] = frozenset({0x7DF, *range(0x7E8, 0x7F0)})
+
+# Called with (addresses probed so far, total) during slow sweeps.
+DiscoveryProgress = Callable[[int, int], Awaitable[None]]
+
+
+def _require_11bit(connection: ObdConnection) -> None:
+    """Refuse up front instead of failing once per address."""
+    if not getattr(connection, "supports_11bit_addressing", True):
+        raise RuntimeError(
+            f"module addressing needs 11-bit CAN, but the active protocol is "
+            f"{connection.protocol_name!r}"
+        )
 
 
 class DiscoveryTier(Enum):
@@ -321,15 +339,15 @@ async def discover_ecus_brute_force(
     connection: ObdConnection,
     *,
     candidate_range: range | None = None,
+    on_progress: DiscoveryProgress | None = None,
 ) -> list[int]:
     """Tier C — brute-force probe across a candidate physical CAN ID range.
 
     Sends TesterPresent (UDS 0x3E 0x00) to each address in *candidate_range*
-    and collects the addresses that return a positive response (0x7E 0x00).
-    Addresses that timeout or return a negative response are silently skipped.
+    and collects the addresses where a module answers.
 
     This is intentionally slow — probing every address in the default range
-    (0x700–0x7FF, 255 addresses after excluding 0x7DF) takes on the order of
+    (0x700–0x7FF, 247 addresses after exclusions) takes on the order of
     tens of seconds to minutes depending on the configured timeout per probe.
     Use Tier B when an address table is available.
 
@@ -359,11 +377,15 @@ async def discover_ecus_brute_force(
         log.warning("Tier C: ATAT 0 failed: %s — continuing", exc)
 
     found: list[int] = []
+    probed = 0
 
     try:
         for addr in candidate_range:
             if addr in _BRUTE_FORCE_SKIP:
                 continue
+            probed += 1
+            if on_progress is not None and probed % 10 == 0:
+                await on_progress(probed, probe_count)
             try:
                 if await connection.probe_ecu_tester_present(addr):
                     found.append(addr)
@@ -389,6 +411,7 @@ async def discover_ecus(
     *,
     cache: EcuCache | None = None,
     vin_prefix: str = "",
+    on_progress: DiscoveryProgress | None = None,
 ) -> EcuDiscoveryResult:
     """Top-level ECU discovery orchestrator — runs tiers in order, merges results.
 
@@ -419,6 +442,8 @@ async def discover_ecus(
             f"CAN variant for this vehicle before scanning."
         )
 
+    _require_11bit(connection)
+
     found: dict[int, DiscoveredEcu] = {}
 
     # ── Tier A — always run ───────────────────────────────────────────────────
@@ -432,7 +457,10 @@ async def discover_ecus(
     if tier_b_entries is not None:
         # Table exists — use Tier B; skip Tier C entirely.
         for ecu in tier_b_entries:
-            if ecu.responded and ecu.address not in found:
+            if ecu.address in found:
+                # Tier A knows it is there; the table knows its name.
+                found[ecu.address] = replace(found[ecu.address], label=ecu.label)
+            elif ecu.responded:
                 found[ecu.address] = ecu
         log.info(
             "discover_ecus: Tier B — %d/%d address(es) responded",
@@ -451,8 +479,9 @@ async def discover_ecus(
             log.info("discover_ecus: Tier C — %d address(es) from cache", len(tier_c_ids))
         else:
             log.info("discover_ecus: running Tier C brute-force (this will be slow)")
-            tier_c_ids = await discover_ecus_brute_force(connection)
-            if cache and vin_prefix:
+            tier_c_ids = await discover_ecus_brute_force(connection, on_progress=on_progress)
+            # An empty result is more likely a bad link than a car without modules.
+            if cache and vin_prefix and tier_c_ids:
                 await cache.save_tier_c_results(vin_prefix, tier_c_ids)
         for addr in tier_c_ids:
             if addr not in found:

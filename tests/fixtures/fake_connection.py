@@ -135,9 +135,9 @@ class FakeConnection:
 
         # Mode 07 (pending) and 0A (permanent) — custom OBDCommand instances,
         # detected by command byte since they are not in the obd.commands namespace.
-        if cmd.command == b"\x07":
+        if cmd.command == b"07":
             return _make_response(cmd, _encode_dtc_payload(self._pending_dtcs))
-        if cmd.command == b"\x0A":
+        if cmd.command == b"0A":
             return _make_response(cmd, _encode_dtc_payload(self._permanent_dtcs))
 
         t = monotonic() - self._t0
