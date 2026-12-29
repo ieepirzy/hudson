@@ -42,6 +42,10 @@ def _configure_logging(debug: bool) -> None:
     root.setLevel(logging.DEBUG)
     root.addHandler(file_handler)
 
+    # Library internals drowned out Hudson's own messages.
+    for name in ("aiosqlite", "asyncio", "httpcore", "httpx"):
+        logging.getLogger(name).setLevel(logging.WARNING)
+
     if debug:
         stderr_handler = logging.StreamHandler(sys.stderr)
         stderr_handler.setLevel(logging.DEBUG)

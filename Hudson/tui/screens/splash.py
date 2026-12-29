@@ -181,7 +181,8 @@ class SplashScreen(Screen[InitResult]):
         try:
             result = await run_init(self._connection, self._events)
         except Exception as exc:  # noqa: BLE001
-            log.exception("init failed")
+            # A missing adapter or ignition is an ordinary situation, not a crash.
+            log.error("init failed: %s", exc, exc_info=not isinstance(exc, ConnectionError))
             await self._events.put(
                 InitEvent(InitStep.CONNECT, "init aborted", error=str(exc), done=True)
             )

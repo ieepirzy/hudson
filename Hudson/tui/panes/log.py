@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 
 from textual.app import ComposeResult
 from textual.widget import Widget
@@ -43,9 +44,13 @@ class _RichLogHandler(logging.Handler):
             open_tag, close_tag = _LEVEL_MARKUP.get(record.levelno, ("", ""))
             text = text.replace("[", r"\[")
             line = f"{open_tag}{text}{close_tag}" if open_tag else text
-            # RichLog.write must run on the main thread; call_from_thread is a no-op
-            # when already on the main thread, so this is safe either way.
-            self._target.app.call_from_thread(self._target.write, line)
+            # RichLog.write must run on the app's thread. call_from_thread raises
+            # when called from that thread itself, so write directly there.
+            app = self._target.app
+            if app._thread_id == threading.get_ident():
+                self._target.write(line)
+            else:
+                app.call_from_thread(self._target.write, line)
         except Exception:
             self.handleError(record)
 

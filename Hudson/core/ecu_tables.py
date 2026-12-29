@@ -81,6 +81,24 @@ ECU_TABLES: dict[str, list[ECUAddressEntry]] = {
                         notes="OBD gateway (J1979-2 extended addressing)"),
     ],
 
+    # ── VW / Audi / SEAT / Škoda ──────────────────────────────────────────────
+    # Request IDs used by UDS-era cars (roughly 2008 onwards); body modules reply
+    # on request + 0x6A.  From community documentation, not yet confirmed on
+    # hardware.  Older CAN cars (e.g. Audi A6 C6) use VW TP 2.0 for everything but
+    # the engine, which Hudson does not implement — no reply is expected there.
+    "vw/audi": [
+        ECUAddressEntry(0x7E0, "Engine"),
+        ECUAddressEntry(0x7E1, "Transmission"),
+        ECUAddressEntry(0x70E, "Central electrics"),
+        ECUAddressEntry(0x710, "Gateway"),
+        ECUAddressEntry(0x712, "Steering assist"),
+        ECUAddressEntry(0x713, "ABS / ESC"),
+        ECUAddressEntry(0x714, "Instrument cluster"),
+        ECUAddressEntry(0x715, "Airbag"),
+        ECUAddressEntry(0x746, "Climate control"),
+        ECUAddressEntry(0x773, "Infotainment"),
+    ],
+
 }
 
 

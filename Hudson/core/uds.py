@@ -65,7 +65,6 @@ _MOCK_RESPONSES: dict[int, bytes] = {
 
 _SAVE_BATCH_SIZE = 50
 _PRIORITY2_RATE = 5.0          # max requests per second for background sweep
-_DEFAULT_TIMEOUT = 0.15        # seconds per identifier probe
 _KEEPALIVE_INTERVAL = 4.0      # seconds between TesterPresent keepalives
 
 ProgressCallback = Callable[[int, int, int, bool], Awaitable[None]]
@@ -114,7 +113,14 @@ class UdsDiscovery:
         """Probe PRIORITY1_RANGES.  Returns list of responding identifier ints."""
         if self._connection.is_mock:
             return await self._run_priority1_mock(on_progress)
+        if await self._cache.priority1_complete(self.cache_key):
+            self._p1_responding = await self._cached_responders()
+            return self._p1_responding
         return await self._run_priority1_real(on_progress)
+
+    async def _cached_responders(self) -> list[int]:
+        rows = await self._cache.get_discovered_identifiers(self.cache_key)
+        return [r["identifier"] for r in rows if r["responded"]]
 
     async def _run_priority1_real(self, on_progress: ProgressCallback) -> list[int]:
         identifiers = _build_identifiers(_priority1_ranges_for_make(self._make))
@@ -130,13 +136,14 @@ class UdsDiscovery:
                     start_idx = i
                     break
 
-        responding: list[int] = []
+        # When resuming, keep what the interrupted run already found.
+        responding: list[int] = await self._cached_responders() if start_idx else []
         batch: list[tuple[int, bool, bytes | None]] = []
         last_keepalive = monotonic()
 
         for i, identifier in enumerate(identifiers[start_idx:], start=start_idx):
             responded, raw = await self._probe_identifier(identifier)
-            if responded:
+            if responded and identifier not in responding:
                 responding.append(identifier)
             batch.append((identifier, responded, raw))
 
@@ -193,6 +200,10 @@ class UdsDiscovery:
             # ECU didn't respond to any priority-1 identifier; skip the full sweep.
             log.info("priority1 found no responses — skipping priority2 sweep")
             return
+        info = await self._cache.get_ecu_version_info(self.cache_key)
+        if info and info["priority2_complete"]:
+            log.info("priority2 sweep already done for %s", self.cache_key)
+            return
 
         identifiers = _build_identifiers(PRIORITY2_RANGES)
         total = len(identifiers)
@@ -237,17 +248,14 @@ class UdsDiscovery:
     # ── Internal ──────────────────────────────────────────────────────────────
 
     async def _probe_identifier(self, identifier: int) -> tuple[bool, bytes | None]:
+        # No asyncio timeout here: the adapter enforces its own (ATST), and one
+        # Bluetooth round trip alone can exceed any useful value.
         try:
-            response = await asyncio.wait_for(
-                self._connection.query_uds_at_addr(self._ecu_addr, identifier),
-                timeout=_DEFAULT_TIMEOUT,
-            )
-            ok = response.status == UdsResponseStatus.OK
+            response = await self._connection.query_uds_at_addr(self._ecu_addr, identifier)
+            ok = response.status in (UdsResponseStatus.OK, UdsResponseStatus.TRUNCATED)
             return (ok, response.data if ok else None)
-        except asyncio.TimeoutError:
-            return (False, None)
         except Exception as exc:
-            # Not a timeout — something unexpected: CAN framing error, serial
+            # Something unexpected: CAN framing error, serial
             # fault, ELM327 in a bad state. Log at WARNING so it's visible in
             # the log file without a full traceback (which would be repeated
             # 1024+ times during a sweep and drown everything else).

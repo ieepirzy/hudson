@@ -35,7 +35,7 @@ from Hudson.core.ecu_cache import EcuCache
 from Hudson.core.kwp2000 import KwpSession
 from Hudson.core.uds import UdsDiscovery
 from Hudson.core.uds_dtc import EcuDiscoveryResult, discover_ecus
-from Hudson.core.vin import resolve_vin_chain
+from Hudson.core.vin import is_vag_calibration_id, read_calibration_id, resolve_vin_chain
 from Hudson.manufacturers.registry import select_decoder
 
 if TYPE_CHECKING:
@@ -136,6 +136,13 @@ async def run_init(
     # ── 4. Manufacturer ──────────────────────────────────────────────────────
     await events.put(InitEvent(InitStep.MANUFACTURER, "loading manufacturer module"))
     module_path = select_decoder(result.vin) if result.vin else "Hudson.manufacturers.generic"
+    # Many pre-2008 cars report no VIN over OBD; the ECU software number still
+    # identifies VAG cars and gives the discovery cache a stable key.
+    calibration_id = None if result.vin else await read_calibration_id(connection)
+    if calibration_id:
+        log.info("no VIN; ECU calibration ID is %r", calibration_id)
+        if is_vag_calibration_id(calibration_id):
+            module_path = "Hudson.manufacturers.vw_audi"
     try:
         result.manufacturer_module = importlib.import_module(module_path)
         result.manufacturer_name = getattr(result.manufacturer_module, "name", "Generic")
@@ -161,7 +168,13 @@ async def run_init(
     # K-line protocols cannot use CAN addressing — skip entirely.
     _proto = result.protocol_name.lower()
     _is_kline = any(kw in _proto for kw in ("9141", "14230", "kwp"))
-    vin_prefix = result.vin[:8] if result.vin else ""
+    if result.vin:
+        vin_prefix = result.vin[:8]
+    else:
+        vin_prefix = f"cal:{calibration_id}" if calibration_id else ""
+
+    async def _on_discovery_progress(done: int, total: int) -> None:
+        await events.put(InitEvent(InitStep.ECU_DISCOVERY, f"probing address {done}/{total}"))
 
     await events.put(InitEvent(InitStep.ECU_DISCOVERY, "probing physical ECU addresses"))
     if not _is_kline:
@@ -171,13 +184,14 @@ async def run_init(
                 result.manufacturer_name,
                 cache=cache,
                 vin_prefix=vin_prefix,
+                on_progress=_on_discovery_progress,
             )
             n = len(result.discovered_ecus.found)
             await events.put(
                 InitEvent(InitStep.ECU_DISCOVERY, f"{n} ECU(s) found", done=True)
             )
         except Exception as exc:  # noqa: BLE001
-            log.exception("ECU address discovery failed")
+            log.warning("ECU address discovery failed: %s", exc)
             await events.put(
                 InitEvent(
                     InitStep.ECU_DISCOVERY,
